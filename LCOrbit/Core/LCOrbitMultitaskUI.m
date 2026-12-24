@@ -9,6 +9,9 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <math.h>
+#import <signal.h>
+#import <unistd.h>
+#import <errno.h>
 
 BOOL OrbitMethodMatches(Class cls, NSString *name, const char *result, NSArray<NSString *> *arguments) {
     Method method=cls?class_getInstanceMethod(cls,NSSelectorFromString(name)):NULL;
@@ -106,6 +109,13 @@ BOOL OrbitLegacyFinalHookOmitted(BOOL legacySceneOS, Class remoteClass, NSDictio
 @end
 
 static char SnapshotKey, ConstraintsKey, HostingPlacementKey, GeometryLogKey, ViewportReadyKey;
+// [PATCH v2] Host status-bar hiding and the top inset captured while it was visible.
+static char HostTopInsetKey;
+static BOOL OrbitHostStatusBarHidden=NO;
+static char GuestPausedKey;
+static void OrbitApplyHostStatusBar(void);
+static void OrbitUpdateGuestProcessStates(void);
+static void OrbitSyncRuntimeState(void);
 static char UIKitSyncSignatureKey, UIKitSyncPendingKey;
 static Class WindowClass, DockClass;
 static IMP OriginalInit, OriginalSetup, OriginalVertical, OriginalFrame;
@@ -343,6 +353,18 @@ static BOOL FullscreenGeometry(UIViewController *window,CGRect *frame,UIInterfac
     NSString *bundle=[(id)SceneController(window) bundleId];
     BOOL enhanced=UIKitTopInsetEnhanced(bundle);
     UIEdgeInsets safe=enhanced?HostUIKitSafeInsets(host):host.safeAreaInsets;
+    // [PATCH v2] Keep the physical top inset while the host status bar is hidden.
+    // Only restore when UIKit reports the host bar hidden, so a legitimate
+    // zero-inset layout with a visible bar keeps its original behavior.
+    if(direction==UIInterfaceOrientationPortrait || direction==UIInterfaceOrientationPortraitUpsideDown) {
+        UIStatusBarManager *hostBar=scene.statusBarManager;
+        if(safe.top>1) {
+            objc_setAssociatedObject(host,&HostTopInsetKey,@(safe.top),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else if(hostBar.statusBarHidden) {
+            NSNumber *cached=objc_getAssociatedObject(host,&HostTopInsetKey);
+            if(cached.doubleValue>1) safe.top=cached.doubleValue;
+        }
+    }
     if(!isfinite(safe.top) || !isfinite(safe.left) || !isfinite(safe.bottom) || !isfinite(safe.right) ||
        safe.top<0 || safe.left<0 || safe.bottom<0 || safe.right<0 ||
        safe.top+safe.bottom>bounds.size.height || safe.left+safe.right>bounds.size.width) return NO;
@@ -373,6 +395,7 @@ static void RecordGeometry(NSString *stage,UIViewController *window,id settings)
     NSUInteger count=[counts[stage] unsignedIntegerValue];
     if(count>=4) return;
     counts[stage]=@(count+1);
+    OrbitSyncRuntimeState();
     UIViewController *scene=SceneController(window);
     UIView *hosting=[(id)scene contentView];
     UIView *parent=hosting.superview;
@@ -515,6 +538,128 @@ static void ConfigureSafeArea(UIViewController *window,id settings) {
     if(FullscreenGeometry(window,&frame,&orientation,&insets)) ApplyGeometry(window,settings,frame,orientation,insets);
 }
 
+// [PATCH v2] Hide LiveContainer's own status bar while a microbead fullscreen
+// Guest covers the host screen. The Guest scene already has its status bar
+// disabled; this removes the remaining host status bar drawn above the Guest.
+// UIViewController and any subclass with its own prefersStatusBarHidden
+// (SwiftUI hosting controllers included) are hooked lazily per class.
+static Class OrbitStatusHooked[16];
+static IMP OrbitStatusOriginals[16];
+static int OrbitStatusHookedCount;
+static IMP OrbitStatusBaseOriginal;
+static IMP OrbitOriginalPrefersStatusBarHiddenFor(id object) {
+    for(Class cls=object_getClass(object); cls; cls=class_getSuperclass(cls))
+        for(int i=0;i<OrbitStatusHookedCount;i++)
+            if(OrbitStatusHooked[i]==cls) return OrbitStatusOriginals[i];
+    return NULL;
+}
+static BOOL OrbitPrefersStatusBarHidden(id self,SEL _cmd) {
+    if(OrbitHostStatusBarHidden) return YES;
+    IMP original=OrbitOriginalPrefersStatusBarHiddenFor(self);
+    return original?((BOOL(*)(id,SEL))original)(self,_cmd):NO;
+}
+static void OrbitHookStatusBarClass(Class cls) {
+    if(!cls || OrbitStatusHookedCount>=16) return;
+    for(int i=0;i<OrbitStatusHookedCount;i++) if(OrbitStatusHooked[i]==cls) return;
+    SEL selector=NSSelectorFromString(@"prefersStatusBarHidden");
+    Method method=class_getInstanceMethod(cls,selector);
+    if(!method) return;
+    IMP current=method_getImplementation(method);
+    if(current==(IMP)OrbitPrefersStatusBarHidden) return; // inherits our hooked base
+    OrbitStatusHooked[OrbitStatusHookedCount]=cls;
+    OrbitStatusOriginals[OrbitStatusHookedCount]=current;
+    OrbitStatusHookedCount++;
+    class_replaceMethod(cls,selector,(IMP)OrbitPrefersStatusBarHidden,method_getTypeEncoding(method));
+}
+static BOOL OrbitGuestCoversHostScreen(void) {
+    if(![LCOrbitHost isHostUI] || ![LCOrbitMultitask isEnabled] || ![LCOrbitMultitask isManagingWindows]) return NO;
+    for(UIViewController *window in [LCOrbitMultitask windows]) {
+        UIView *view=window.view;
+        if(view && view.window && !view.hidden && view.alpha>0.1) return YES;
+    }
+    return NO;
+}
+static void OrbitApplyHostStatusBar(void) {
+    if(!NSThread.isMainThread || !OrbitStatusBaseOriginal) return;
+    BOOL hide=OrbitGuestCoversHostScreen();
+    if(hide==OrbitHostStatusBarHidden) return;
+    OrbitHostStatusBarHidden=hide;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if(window.windowLevel!=UIWindowLevelNormal) continue;
+            UIViewController *controller=window.rootViewController;
+            while(controller) {
+                OrbitHookStatusBarClass(object_getClass(controller));
+                [controller setNeedsStatusBarAppearanceUpdate];
+                controller=controller.presentedViewController;
+            }
+        }
+    }
+    [LCOrbitLog appendEvent:@"host-status-bar" details:@{@"hidden":@(hide)} kind:@"runtime"];
+}
+void LCOrbitSyncHostStatusBar(void) {
+    if(!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(),^{ LCOrbitSyncHostStatusBar(); }); return; }
+    OrbitSyncRuntimeState();
+}
+// [PATCH v3] Pause hidden microbead Guests (SIGSTOP) so switching apps stops
+// their background work, and resume them (SIGCONT) when shown again. PiP
+// windows and windows that are not attached yet keep running.
+static BOOL OrbitSignalGuest(id scene,int signalNumber) {
+    SEL extSelector=NSSelectorFromString(@"extension");
+    id extension=[scene respondsToSelector:extSelector]?((id(*)(id,SEL))objc_msgSend)(scene,extSelector):nil;
+    SEL killSelector=NSSelectorFromString(@"_kill:");
+    if(extension && [extension respondsToSelector:killSelector]) {
+        ((void(*)(id,SEL,int))objc_msgSend)(extension,killSelector,signalNumber);
+        return YES;
+    }
+    SEL pidSelector=NSSelectorFromString(@"pid");
+    if([scene respondsToSelector:pidSelector]) {
+        int pid=((int(*)(id,SEL))objc_msgSend)(scene,pidSelector);
+        if(pid>0) return kill(pid,signalNumber)==0;
+    }
+    return NO;
+}
+static int OrbitGuestPID(id scene) {
+    SEL pidSelector=NSSelectorFromString(@"pid");
+    if(!scene || ![scene respondsToSelector:pidSelector]) return 0;
+    int pid=((int(*)(id,SEL))objc_msgSend)(scene,pidSelector);
+    return (pid>0 && getpgid(pid)>0)?pid:0;
+}
+static void OrbitUpdateGuestProcessStates(void) {
+    if(!NSThread.isMainThread || ![LCOrbitHost isHostUI]) return;
+    BOOL manage=[LCOrbitMultitask isEnabled] && [LCOrbitMultitask isManagingWindows];
+    for(UIViewController *window in [LCOrbitMultitask windows]) {
+        id scene=SceneController(window);
+        int pid=OrbitGuestPID(scene);
+        if(pid<=0) continue;
+        BOOL alreadyPaused=[objc_getAssociatedObject(window,&GuestPausedKey) boolValue];
+        UIView *view=window.view;
+        BOOL attached=view && view.window!=nil;
+        BOOL visible=attached && !view.hidden && view.alpha>0.1;
+        SEL state=NSSelectorFromString(@"shouldIgnoreSceneUpdates");
+        BOOL pip=[scene respondsToSelector:state] && ((BOOL(*)(id,SEL))objc_msgSend)(scene,state);
+        BOOL keepRunning=!manage || visible || pip || !attached;
+        NSString *guestBundle=[(id)scene bundleId]?:@"unknown";
+        if(!keepRunning && !alreadyPaused) {
+            if(OrbitSignalGuest(scene,SIGSTOP)) {
+                objc_setAssociatedObject(window,&GuestPausedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [LCOrbitLog appendEvent:@"guest-process-paused" details:@{@"pid":@(pid),@"guestBundle":guestBundle} kind:@"runtime"];
+            } else {
+                [LCOrbitLog appendEvent:@"guest-process-pause-failed" details:@{@"pid":@(pid),@"guestBundle":guestBundle,@"error":@(errno)} kind:@"runtime"];
+            }
+        } else if(keepRunning && alreadyPaused) {
+            if(OrbitSignalGuest(scene,SIGCONT)) {
+                objc_setAssociatedObject(window,&GuestPausedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [LCOrbitLog appendEvent:@"guest-process-resumed" details:@{@"pid":@(pid),@"guestBundle":guestBundle} kind:@"runtime"];
+            }
+        }
+    }
+}
+static void OrbitSyncRuntimeState(void) {
+    OrbitApplyHostStatusBar();
+    OrbitUpdateGuestProcessStates();
+}
 static void LayoutFullscreen(UIViewController *window) {
     if(!NSThread.isMainThread || OrbitPiPProtectedWindow(window)) return;
     UIViewController *scene=SceneController(window);
@@ -806,6 +951,7 @@ static void Activate(UIViewController *window,SEL selector) {
         UpdateScene(window,nil);
         NotifyReactivatedGuest(window);
     }
+    OrbitSyncRuntimeState();
 }
 static id InitWindow(id __attribute__((ns_consumed)) self,SEL selector,NSString *name,NSString *bundle,NSString *container,UIViewController *root) __attribute__((ns_returns_retained));
 static id InitWindow(id __attribute__((ns_consumed)) self,SEL selector,NSString *name,NSString *bundle,NSString *container,UIViewController *root) {
@@ -938,6 +1084,7 @@ static void WindowDidAddSubview(UIWindow *window,SEL selector,UIView *subview) {
         SyncNativeDockSurface();
         [LCOrbitLog appendEvent:@"native-dock-attached" details:@{@"microbead":@(BeadMenu())} kind:@"runtime"];
     }
+    if([LCOrbitHost isHostUI]) OrbitSyncRuntimeState();
 }
 static void ShowDock(id dock,SEL selector) {
     if(BeadMenu()) {
@@ -967,12 +1114,23 @@ static void HostingBringToFront(UIView *hosting,SEL selector,UIView *view) {
             UpdateScene(window,nil);
             NotifyReactivatedGuest(window);
         }
+        OrbitSyncRuntimeState();
         break;
     }
 }
 static void Minimize(UIViewController *window,SEL selector) {
     ((void(*)(id,SEL))OriginalMinimize)(window,selector);
     if([LCOrbitMultitask isEnabled]) [LCOrbitMultitask didHideWindow:window];
+    OrbitSyncRuntimeState();
+}
+static IMP OriginalCloseWindow;
+static void CloseWindow(UIViewController *window,SEL selector) {
+    if(objc_getAssociatedObject(window,&GuestPausedKey)) {
+        id scene=SceneController(window);
+        if(scene) OrbitSignalGuest(scene,SIGCONT);
+        objc_setAssociatedObject(window,&GuestPausedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if(OriginalCloseWindow) ((void(*)(id,SEL))OriginalCloseWindow)(window,selector);
 }
 
 static void Replace(Class cls,NSString *name,IMP replacement,IMP *original) {
@@ -1164,6 +1322,8 @@ static void PiPStarting(id manager,SEL selector,id controller) {
     Replace(WindowClass,@"appSceneVC:didInitializeWithError:",(IMP)Initialized,&OriginalInitialized);
     Replace(WindowClass,@"viewDidLayoutSubviews",(IMP)Layout,&OriginalLayout);
     Replace(WindowClass,@"minimizeWindow",(IMP)Minimize,&OriginalMinimize);
+    if(class_getInstanceMethod(WindowClass,NSSelectorFromString(@"closeWindow")))
+        Replace(WindowClass,@"closeWindow",(IMP)CloseWindow,&OriginalCloseWindow);
     Replace(DockClass,@"showDock",(IMP)ShowDock,&OriginalShowDock);
     Replace(DockClass,@"showDockFromHidden",(IMP)ShowHidden,&OriginalShowHidden);
     Replace(DockClass,@"toggleDockVisibility",(IMP)ToggleDock,&OriginalToggleDock);
@@ -1177,7 +1337,23 @@ static void PiPStarting(id manager,SEL selector,id controller) {
         Replace(pipClass,@"pictureInPictureControllerWillStartPictureInPicture:",(IMP)PiPStarting,&OriginalPiPStarting);
     if(OrbitMethodMatches(pipClass,@"pictureInPictureControllerDidStopPictureInPicture:",@encode(void),@[@"@"]))
         Replace(pipClass,@"pictureInPictureControllerDidStopPictureInPicture:",(IMP)PiPStopped,&OriginalPiPStopped);
+    if([LCOrbitHost isHostUI] && !OrbitStatusBaseOriginal) {
+        SEL statusSelector=NSSelectorFromString(@"prefersStatusBarHidden");
+        Method statusMethod=class_getInstanceMethod(UIViewController.class,statusSelector);
+        if(statusMethod) {
+            IMP base=method_getImplementation(statusMethod);
+            if(base!=(IMP)OrbitPrefersStatusBarHidden) {
+                OrbitStatusHooked[OrbitStatusHookedCount]=UIViewController.class;
+                OrbitStatusOriginals[OrbitStatusHookedCount]=base;
+                OrbitStatusHookedCount++;
+                class_replaceMethod(UIViewController.class,statusSelector,
+                    (IMP)OrbitPrefersStatusBarHidden,method_getTypeEncoding(statusMethod));
+                OrbitStatusBaseOriginal=base;
+            }
+        }
+    }
     installed=YES;
+    OrbitSyncRuntimeState();
     return YES;
 }
 + (void)refreshPresentation {
@@ -1206,6 +1382,7 @@ static void PiPStarting(id manager,SEL selector,id controller) {
             restored|=objc_getAssociatedObject(window,&SnapshotKey)!=nil;
             RestoreAppearance(window);
         }
+        OrbitSyncRuntimeState();
         if(restored && OriginalShowDock) {
             ((void(*)(id,SEL))OriginalShowDock)(Dock(),NSSelectorFromString(@"showDock"));
             // LC's hide animation clears isVisible only in its completion.

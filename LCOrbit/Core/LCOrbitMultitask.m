@@ -16,6 +16,12 @@ static NSString *const SwitcherModeKey=@"LCFloatingMenu.taskSwitcherMode";
 static NSString *const SwitcherPresentationKey=@"LCFloatingMenu.taskSwitcherPresentation";
 static NSString *const PreviousModeKey=@"LCFloatingMenu.previousMultitaskMode";
 static NSString *const AutoPiPKey=@"LCFloatingMenu.autoPiPApps";
+// [PATCH v2] LCOrbitMultitaskUI.m owns the host status-bar helper. Weak so
+// standalone native fixtures that compile only this file still link.
+extern void LCOrbitSyncHostStatusBar(void) __attribute__((weak));
+static inline void SyncHostStatusBar(void) {
+    if(LCOrbitSyncHostStatusBar) LCOrbitSyncHostStatusBar();
+}
 
 @interface LCOrbitTaskWindow : NSObject
 @property(nonatomic,weak) id window;
@@ -357,6 +363,7 @@ static void FinishLaunch(NSUUID *token,NSNumber *pid,NSError *error) {
         }
     }
     if(ActiveWindow==window) { ActiveWindow=nil;changed=YES; }
+    SyncHostStatusBar();
     // Module shutdown calls forgetWindow:nil even if no weak entry expired.
     // Reconcile the auto-PiP opt-in immediately in that case as well.
     RefreshAutomaticPiP();
@@ -373,6 +380,7 @@ static void FinishLaunch(NSUUID *token,NSNumber *pid,NSError *error) {
     if(![self isEnabled]) return;
     if([self isManagingWindows]) for(id other in [self windows]) if(other!=window) SetVisible(other,NO);
     ActiveWindow=window;
+    SyncHostStatusBar();
     RefreshAutomaticPiP();
     [NSNotificationCenter.defaultCenter postNotificationName:LCOrbitMultitaskMenuRequestedNotification
         object:self userInfo:@{@"expanded":@NO}];
@@ -380,6 +388,7 @@ static void FinishLaunch(NSUUID *token,NSNumber *pid,NSError *error) {
 + (void)didHideWindow:(id)window {
     if(ActiveWindow!=window) return;
     ActiveWindow=nil;
+    SyncHostStatusBar();
     RefreshAutomaticPiP();
     if([self isEnabled]) [NSNotificationCenter.defaultCenter postNotificationName:LCOrbitMultitaskMenuRequestedNotification
         object:self userInfo:@{@"expanded":@NO}];
@@ -451,6 +460,7 @@ static void FinishLaunch(NSUUID *token,NSNumber *pid,NSError *error) {
     }
     for(id window in [self windows]) SetVisible(window,NO);
     ActiveWindow=nil;
+    SyncHostStatusBar();
     RefreshAutomaticPiP();
 }
 + (BOOL)isRunningGuest:(NSDictionary *)guest {
