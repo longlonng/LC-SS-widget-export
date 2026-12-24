@@ -428,10 +428,10 @@ int main(void) {
         hook_FBScene_performUpdateWithoutActivation(remote,NSSelectorFromString(@"_performUpdateWithoutActivation:"),^(OrbitSettings *settings,id context) {
             settings.statusBarDisabled=YES;
         });
-        Expect(!remote.settings.statusBarDisabled,
-            @"final fullscreen transaction enables Guest statusbar layout");
-        Expect(remote.settings.statusBarHeight==54 && CGRectEqualToRect(remote.settings.statusBarAvoidanceFrame,CGRectMake(0,0,390,54)),
-            @"fullscreen remote transaction receives actual host statusbar metrics");
+        Expect(remote.settings.statusBarDisabled,
+            @"final fullscreen transaction keeps Guest statusbar disabled by default");
+        Expect(remote.settings.statusBarHeight==0 && CGRectEqualToRect(remote.settings.statusBarAvoidanceFrame,CGRectZero),
+            @"fullscreen remote transaction clears Guest statusbar geometry by default");
         host.windowScene.statusBarManager.statusBarHidden=YES;
         FinalSceneSettings(remote,NSSelectorFromString(@"hook__performUpdateWithoutActivation:"),nil);
         Expect(remote.settings.statusBarHeight==0 && CGRectEqualToRect(remote.settings.statusBarAvoidanceFrame,CGRectZero),
@@ -526,14 +526,14 @@ int main(void) {
                 Expect(first.safeAreaInsetsPortrait.top==59 && first.safeAreaInsetsPortrait.bottom==34 &&
                     first.peripheryInsets.top==59 && first.safeAreaEdgeInsets.bottom==34,
                     hostingAPI.boolValue?@"hosting initial parameters reserve statusbar and home indicator":@"legacy initial parameters reserve statusbar and home indicator");
-                Expect(first.statusBarHeight==54 && first.statusBarAvoidanceFrame.size.height==54,
-                    @"initial Guest parameters contain full statusbar geometry before launch");
-                Expect(first.canShowAlerts && first.foreground && !first.statusBarDisabled && first.level==1 &&
+                Expect(first.statusBarHeight==0 && first.statusBarAvoidanceFrame.size.height==0,
+                    @"initial Guest parameters clear statusbar geometry by default");
+                Expect(first.canShowAlerts && first.foreground && first.statusBarDisabled && first.level==1 &&
                     [first.persistenceIdentifier isEqualToString:@"guest-container"],@"initial geometry preserves LC lifecycle and container fields");
             }
         }
         [scene updateSettingsWithBlock:^(OrbitSettings *settings) { settings.statusBarDisabled=YES; }];
-        Expect(!scene.settings.statusBarDisabled,@"queued resize cannot restore windowed statusbar policy");
+        Expect(scene.settings.statusBarDisabled,@"queued resize keeps Guest statusbar disabled");
         host.frame=CGRectMake(0,0,844,390);host.windowScene.interfaceOrientation=UIInterfaceOrientationLandscapeLeft;
         host.safeAreaInsets=(UIEdgeInsets){0,59,21,59};
         for(NSNumber *hostingAPI in @[@YES,@NO]) {

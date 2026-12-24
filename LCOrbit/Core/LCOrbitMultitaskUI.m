@@ -455,41 +455,60 @@ static void ApplyGeometry(UIViewController *window,id settings,CGRect frame,UIIn
         }
         [settings setDeviceOrientation:dev];
     }
+    // [PATCH: hide Guest status bar in fullscreen multitask]
     // Decorated LC windows disable the Guest status bar. Fullscreen Guests
-    // need normal status-bar layout as well as safe-area insets and host metrics.
-    // Landscape is the exception: iOS draws no status bar there, so a portrait-
-    // shaped bar copied from the host would land on the right edge as stray
-    // battery/signal/time glyphs inside the Guest window.
+    // previously re-enabled it in portrait and copied host status-bar metrics,
+    // leaving iOS time/signal/battery glyphs at the top of the Guest window.
+    // Default = hidden, matching the decorated path. Set LCOrbitStorage
+    // key "hideGuestStatusBar" (module "LCFloatingMenu") to NO to restore.
+    // Dynamic lookup keeps the standalone macOS test fixture linkable.
+    Class orbitStorage=NSClassFromString(@"LCOrbitStorage");
+    SEL orbitPref=NSSelectorFromString(@"objectForKey:module:");
+    BOOL canReadPref=orbitStorage && [orbitStorage respondsToSelector:orbitPref];
+    BOOL hideStatusBar=YES;
+    if(canReadPref) {
+        id pref=((id(*)(id,SEL,id,id))objc_msgSend)(orbitStorage,orbitPref,@"hideGuestStatusBar",@"LCFloatingMenu");
+        if([pref isKindOfClass:NSNumber.class]) hideStatusBar=[pref boolValue];
+    }
     BOOL landscape=UIInterfaceOrientationIsLandscape(orientation);
-    if([settings respondsToSelector:@selector(setStatusBarDisabled:)]) [settings setStatusBarDisabled:landscape];
-    if(landscape) {
+    BOOL disableStatusBar=hideStatusBar || landscape;
+    if([settings respondsToSelector:@selector(setStatusBarDisabled:)]) [settings setStatusBarDisabled:disableStatusBar];
+    if(disableStatusBar) {
         if([settings respondsToSelector:@selector(setStatusBarHeight:)]) [settings setStatusBarHeight:0];
         if([settings respondsToSelector:@selector(setStatusBarAvoidanceFrame:)]) [settings setStatusBarAvoidanceFrame:CGRectZero];
-    }
-    UIWindow *host=window.view.window ?: window.parentViewController.view.window;
-    UIStatusBarManager *manager=host.windowScene.statusBarManager;
-    if(manager) {
-        CGRect avoidance=CGRectZero;
-        CGRect bar=manager.statusBarFrame;
-        if(!manager.statusBarHidden && !landscape && OrbitValidFrame(bar)) {
-            avoidance=[host convertRect:bar fromCoordinateSpace:host.windowScene.coordinateSpace];
-            UIView *hosting=[(id)SceneController(window) contentView];
-            if(hosting.window==host && OrbitValidFrame(hosting.bounds) && CGAffineTransformIsIdentity(hosting.transform))
-                avoidance=[hosting convertRect:avoidance fromView:host];
-            CGRect viewport=UIInterfaceOrientationIsLandscape(orientation)?
-                CGRectMake(0,0,frame.size.height,frame.size.width):frame;
-            avoidance=CGRectIntersection(avoidance,viewport);
-            if(!OrbitValidFrame(avoidance)) avoidance=CGRectZero;
+    } else {
+        UIWindow *host=window.view.window ?: window.parentViewController.view.window;
+        UIStatusBarManager *manager=host.windowScene.statusBarManager;
+        if(manager) {
+            CGRect avoidance=CGRectZero;
+            CGRect bar=manager.statusBarFrame;
+            if(!manager.statusBarHidden && !landscape && OrbitValidFrame(bar)) {
+                avoidance=[host convertRect:bar fromCoordinateSpace:host.windowScene.coordinateSpace];
+                UIView *hosting=[(id)SceneController(window) contentView];
+                if(hosting.window==host && OrbitValidFrame(hosting.bounds) && CGAffineTransformIsIdentity(hosting.transform))
+                    avoidance=[hosting convertRect:avoidance fromView:host];
+                CGRect viewport=UIInterfaceOrientationIsLandscape(orientation)?
+                    CGRectMake(0,0,frame.size.height,frame.size.width):frame;
+                avoidance=CGRectIntersection(avoidance,viewport);
+                if(!OrbitValidFrame(avoidance)) avoidance=CGRectZero;
+            }
+            // Enabling the flag alone leaves LC's zero statusbar geometry intact.
+            // Copy real host metrics at the same final boundary as safe-area data.
+            if([settings respondsToSelector:@selector(setStatusBarHeight:)]) [settings setStatusBarHeight:CGRectGetHeight(avoidance)];
+            if([settings respondsToSelector:@selector(setStatusBarAvoidanceFrame:)]) [settings setStatusBarAvoidanceFrame:avoidance];
         }
-        // Enabling the flag alone leaves LC's zero statusbar geometry intact.
-        // Copy real host metrics at the same final boundary as safe-area data.
-        if([settings respondsToSelector:@selector(setStatusBarHeight:)]) [settings setStatusBarHeight:CGRectGetHeight(avoidance)];
-        if([settings respondsToSelector:@selector(setStatusBarAvoidanceFrame:)]) [settings setStatusBarAvoidanceFrame:avoidance];
+    }
+    // Optional: LCOrbitStorage key "hideGuestStatusBarTopInset" = YES also clears
+    // the reserved top safe-area strip (avoid on notch / Dynamic Island devices).
+    UIEdgeInsets geometryInsets=insets;
+    if(hideStatusBar && canReadPref) {
+        id zeroTop=((id(*)(id,SEL,id,id))objc_msgSend)(orbitStorage,orbitPref,@"hideGuestStatusBarTopInset",@"LCFloatingMenu");
+        if([zeroTop isKindOfClass:NSNumber.class] && [zeroTop boolValue]) geometryInsets.top=0;
     }
     [settings setFrame:frame];
-    [settings setPeripheryInsets:insets];
-    [settings setSafeAreaInsetsPortrait:PortraitInsets(insets,orientation)];
-    if([settings respondsToSelector:@selector(setSafeAreaEdgeInsets:)]) [settings setSafeAreaEdgeInsets:insets];
+    [settings setPeripheryInsets:geometryInsets];
+    [settings setSafeAreaInsetsPortrait:PortraitInsets(geometryInsets,orientation)];
+    if([settings respondsToSelector:@selector(setSafeAreaEdgeInsets:)]) [settings setSafeAreaEdgeInsets:geometryInsets];
 }
 static void ConfigureSafeArea(UIViewController *window,id settings) {
     CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
