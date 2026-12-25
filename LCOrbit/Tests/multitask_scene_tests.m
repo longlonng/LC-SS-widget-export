@@ -162,6 +162,7 @@ static NSString *NSStringFromUIEdgeInsets(UIEdgeInsets insets) {
 @end
 @compatibility_alias UIDevice OrbitDevice;
 static char ViewportReadyKey,UIKitSyncSignatureKey,UIKitSyncPendingKey,HostTopInsetKey;
+static BOOL OrbitHostStatusBarHidden=NO;
 static NSMutableDictionary *LayoutPreferences;
 @interface LCOrbitLog : NSObject
 + (void)appendEvent:(NSString *)event details:(NSDictionary *)details kind:(NSString *)kind;

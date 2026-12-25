@@ -353,14 +353,15 @@ static BOOL FullscreenGeometry(UIViewController *window,CGRect *frame,UIInterfac
     NSString *bundle=[(id)SceneController(window) bundleId];
     BOOL enhanced=UIKitTopInsetEnhanced(bundle);
     UIEdgeInsets safe=enhanced?HostUIKitSafeInsets(host):host.safeAreaInsets;
-    // [PATCH v2] Keep the physical top inset while the host status bar is hidden.
-    // Only restore when UIKit reports the host bar hidden, so a legitimate
-    // zero-inset layout with a visible bar keeps its original behavior.
+    // [PATCH v2] Keep the physical top inset while the host status bar is hidden
+    // by this plugin's own hook. A host that merely reports its bar hidden (e.g.
+    // an immersive app or the UIKit zero-inset fixtures) keeps original behavior
+    // and adds no bogus top inset.
     if(direction==UIInterfaceOrientationPortrait || direction==UIInterfaceOrientationPortraitUpsideDown) {
         UIStatusBarManager *hostBar=scene.statusBarManager;
         if(safe.top>1) {
             objc_setAssociatedObject(host,&HostTopInsetKey,@(safe.top),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        } else if(hostBar.statusBarHidden) {
+        } else if(hostBar.statusBarHidden && OrbitHostStatusBarHidden) {
             NSNumber *cached=objc_getAssociatedObject(host,&HostTopInsetKey);
             if(cached.doubleValue>1) safe.top=cached.doubleValue;
         }
