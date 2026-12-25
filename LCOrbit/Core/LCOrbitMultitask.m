@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <dlfcn.h>
 
 NSString *const LCOrbitMultitaskLaunchFailedNotification=@"LCOrbitMultitaskLaunchFailed";
 NSString *const LCOrbitMultitaskMenuRequestedNotification=@"LCOrbitMultitaskMenuRequested";
@@ -16,11 +17,19 @@ static NSString *const SwitcherModeKey=@"LCFloatingMenu.taskSwitcherMode";
 static NSString *const SwitcherPresentationKey=@"LCFloatingMenu.taskSwitcherPresentation";
 static NSString *const PreviousModeKey=@"LCFloatingMenu.previousMultitaskMode";
 static NSString *const AutoPiPKey=@"LCFloatingMenu.autoPiPApps";
-// [PATCH v2] LCOrbitMultitaskUI.m owns the host status-bar helper. Weak so
-// standalone native fixtures that compile only this file still link.
-extern void LCOrbitSyncHostStatusBar(void) __attribute__((weak));
+// [PATCH v2/v3] LCOrbitMultitaskUI.m owns the host status-bar/guest-process
+// helper. Resolve it at runtime so standalone native fixtures that compile
+// only this file still link (a weak extern still fails to link on x86_64).
+typedef void (*LCOrbitSyncHostStatusBarFunction)(void);
 static inline void SyncHostStatusBar(void) {
-    if(LCOrbitSyncHostStatusBar) LCOrbitSyncHostStatusBar();
+    static LCOrbitSyncHostStatusBarFunction sync=NULL;
+    static BOOL resolved=NO;
+    if(!resolved) {
+        void *symbol=dlsym(RTLD_DEFAULT,"LCOrbitSyncHostStatusBar");
+        memcpy(&sync,&symbol,sizeof(sync));
+        resolved=YES;
+    }
+    if(sync) sync();
 }
 
 @interface LCOrbitTaskWindow : NSObject
